@@ -1,10 +1,14 @@
 # ple-harness
 
-An entry for the PLE agent-harness competition
-([kit](https://github.com/google-research/ple)). It is the kit's
-`custom-openai` sample with three general additions in `gate.py`. None of them
-knows any task: they read the paths the task's instruction names and check the
-files at those paths by their format.
+An agent harness for long engineering tasks. A model works for hours with
+shell and file tools, and the harness keeps it on track: it budgets the time,
+checks the files the task asks for before the model stops, and saves partial
+work when time runs out.
+
+It runs tasks from the [PLE](https://github.com/google-research/ple) engineering
+benchmark and is built on that kit's `custom-openai` sample, with three general
+additions in `gate.py`. None of them knows any task: they read the paths the
+task's instruction names and check the files at those paths by their format.
 
 - **Time cap.** The run stops itself after 5 hours, or 4 hours when the task
   serves project applications over MCP (`CAP_SEC` and `CAP_APPS_SEC` under
@@ -20,8 +24,9 @@ files at those paths by their format.
   named paths (archive contents included). A second round runs only if that
   check still finds a problem.
 
-`serve.py` also waits longer between retries (up to 5 minutes), since the free
-Gemini API answers 503 for minutes at busy times.
+`serve.py` also keeps retrying a failed model call every 5 minutes until the
+deadline is near, instead of giving up after a fixed count, since the free
+Gemini API refuses requests (429 and 503) for minutes at busy times.
 
 ## Model
 
@@ -47,7 +52,9 @@ The tests run the gate's container scripts with the local `python3` and drive
 `serve.solve` with a scripted model. They need no model, key or Docker.
 
 `.github/workflows/dev-task.yml` runs dev tasks on GitHub Actions, one task per
-job, and uploads each run folder encrypted.
+job, and uploads each run folder encrypted. It uses `gemini-3.8-flash` by
+default, since the free Gemini tier allows `gemini-4-hydrogen` only 20 requests
+a day.
 
 ## License
 
