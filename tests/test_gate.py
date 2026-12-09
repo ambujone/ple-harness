@@ -461,6 +461,20 @@ class RetryTest(unittest.TestCase):
                      list(serve.RETRY_WAITS[:2]))
 
 
+  def test_thinking_refused(self):
+    """A model without thinking gets the call again without an effort."""
+    agent = serve.Agent(FakeSession("", tempfile.mkdtemp(), left=3600), None)
+    refused = openai.BadRequestError(
+        'Error code: 400 - {"error": {"message": "Thinking budget is not'
+        ' supported for this model.", "status": "INVALID_ARGUMENT"}}',
+        response=mock.Mock(status_code=400, headers={}), body=None)
+    stream = mock.AsyncMock(side_effect=[refused, reply("ok")])
+    with mock.patch.object(serve.Agent, "stream", stream), \
+         mock.patch.object(serve.Agent, "record", mock.AsyncMock()):
+      self.assertEqual(run(agent.complete()).text, "ok")
+    self.assertEqual(agent.effort, {})
+
+
 class PacerTest(unittest.TestCase):
 
   def test_waits_for_room_in_the_last_minute(self):

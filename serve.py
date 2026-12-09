@@ -1311,7 +1311,9 @@ class Agent:
     """Stops sending `reasoning_effort` once an endpoint refuses it.
 
     A model without reasoning, or a server that does not know the parameter,
-    answers `400` naming it (`reasoning.effort` on the Responses API).
+    answers `400` naming it (`reasoning.effort` on the Responses API) or the
+    setting it became (Gemma on the Gemini API: "Thinking budget is not
+    supported for this model").
 
     Args:
       error: Error message string from a 400 `APIStatusError`.
@@ -1319,7 +1321,9 @@ class Agent:
     Returns:
       `True` if `reasoning_effort` was being sent and is now dropped.
     """
-    if not self.effort or not re.search(r"reasoning[._]effort", error):
+    if not self.effort or not re.search(
+        r"reasoning[._]effort|thinking[ _]?(budget|level|config)", error, re.I
+    ):
       return False
     self.effort = {}
     return True
