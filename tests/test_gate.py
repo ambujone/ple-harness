@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 import zipfile
 from unittest import mock
@@ -410,8 +411,8 @@ class RetryTest(unittest.TestCase):
            ' "GenerateRequestsPerDayPerProjectPerModel-FreeTier", "quotaValue":'
            ' "20"}]}, {"retryDelay": "82804s"}]}}')
   MINUTE = ('{"error": {"code": 429, "details": [{"violations": [{"quotaId":'
-            ' "GenerateContentInputTokensPerModelPerMinute-FreeTier"}]},'
-            ' {"retryDelay": "20s"}]}}')
+            ' "GenerateContentInputTokensPerModelPerMinute-FreeTier",'
+            ' "quotaValue": "16000"}]}, {"retryDelay": "20s"}]}}')
 
   def test_used_up(self):
     self.assertTrue(serve.used_up(self.DAILY))
@@ -435,14 +436,151 @@ class RetryTest(unittest.TestCase):
     sleep.assert_not_called()
 
   def test_minute_quota_is_retried(self):
+    """It waits the retry delay and then paces calls by the quota."""
     agent = serve.Agent(FakeSession("", tempfile.mkdtemp(), left=3600), None)
     stream = mock.AsyncMock(side_effect=[self.error(self.MINUTE), reply("ok")])
     with mock.patch.object(serve.Agent, "stream", stream), \
          mock.patch.object(serve.Agent, "record", mock.AsyncMock()), \
          mock.patch.object(serve.asyncio, "sleep", mock.AsyncMock()) as sleep:
       self.assertEqual(run(agent.complete()).text, "ok")
-    sleep.assert_called_once_with(serve.RETRY_WAITS[0])
+    sleep.assert_called_once_with(21)
+    self.assertEqual(agent.pace.limit, 16000)
+    self.assertEqual(agent.compact_at(), 12000)
 
+  def test_busy_server_waits_grow(self):
+    agent = serve.Agent(FakeSession("", tempfile.mkdtemp(), left=3600), None)
+    busy = openai.InternalServerError(
+        "Error code: 503 - high demand",
+        response=mock.Mock(status_code=503, headers={}), body=None)
+    stream = mock.AsyncMock(side_effect=[busy, busy, reply("ok")])
+    with mock.patch.object(serve.Agent, "stream", stream), \
+         mock.patch.object(serve.Agent, "record", mock.AsyncMock()), \
+         mock.patch.object(serve.asyncio, "sleep", mock.AsyncMock()) as sleep:
+      self.assertEqual(run(agent.complete()).text, "ok")
+    self.assertEqual([c.args[0] for c in sleep.call_args_list],
+                     list(serve.RETRY_WAITS[:2]))
+
+
+class PacerTest(unittest.TestCase):
+
+  def test_waits_for_room_in_the_last_minute(self):
+    pace = serve.Pacer(15000)
+    pace.add(0, 6000)
+    pace.add(20, 6000)
+    self.assertEqual(pace.delay(3000, now=30), 0)
+    self.assertEqual(pace.delay(4000, now=30), 30)  # until the first leaves
+    self.assertEqual(pace.delay(10000, now=30), 50)  # until both leave
+    self.assertEqual(pace.delay(20000, now=30), 50)  # too big: a clear minute
+    self.assertEqual(pace.delay(10000, now=81), 0)
+    self.assertEqual(len(pace.sent), 0)
+
+  def test_no_limit(self):
+    pace = serve.Pacer(0)
+    pace.add(0, 10**6)
+    self.assertEqual(pace.delay(10**6, now=1), 0)
+
+  def test_stream_waits(self):
+    """A call waits when the last minute's prompts leave no room for it."""
+    agent = serve.Agent(FakeSession("", tempfile.mkdtemp(), left=3600), None)
+    agent.pace.limit = 1000
+    agent.pace.add(serve.time.monotonic(), 900)
+    usage = types.SimpleNamespace(prompt_tokens=500, completion_tokens=1,
+                                  prompt_tokens_details=None)
+    chunk = types.SimpleNamespace(usage=usage, choices=[types.SimpleNamespace(
+        finish_reason="stop",
+        delta=types.SimpleNamespace(content="ok", tool_calls=None))])
+
+    async def chunks():
+      yield chunk
+
+    create = mock.AsyncMock(return_value=chunks())
+    with mock.patch.object(serve.client.chat.completions, "create", create), \
+         mock.patch.object(serve.asyncio, "sleep", mock.AsyncMock()) as sleep:
+      got = run(agent.stream([{"role": "user", "content": "hi"}], "auto", 0))
+    self.assertEqual(got.text, "ok")
+    self.assertGreater(sleep.call_args.args[0], 55)
+    self.assertEqual(agent.pace.sent[-1][1], 500)  # the measured prompt
+
+
+class BudgetTest(unittest.TestCase):
+  """Trimming keeps the prompt under a small COMPACT_AT_TOKENS budget."""
+
+  BUDGET = 12000
+
+  def setUp(self):
+    patch = mock.patch.object(serve, "COMPACT_AT_TOKENS", self.BUDGET)
+    patch.start()
+    self.addCleanup(patch.stop)
+    self.agent = serve.Agent(
+        FakeSession("", tempfile.mkdtemp(), left=3600), None)
+    self.head = [{"role": "system", "content": "system prompt"},
+                 {"role": "user", "content": "the task " * 400}]
+
+  def turns(self, count, argument, result):
+    """`count` tool rounds with `argument` and `result` characters each."""
+    messages = []
+    for n in range(count):
+      messages += [
+          {"role": "assistant", "content": "", "tool_calls": [{
+              "id": f"c{n}", "type": "function", "function": {
+                  "name": "bash", "arguments": "x" * argument}}]},
+          {"role": "tool", "tool_call_id": f"c{n}", "content": "y" * result},
+      ]
+    messages.append({"role": "assistant", "content": "next"})
+    return messages
+
+  def test_old_results_cut_first(self):
+    self.agent.messages = self.head + self.turns(14, 100, 4000)
+    newest = self.agent.messages[-2]["content"]
+    self.assertGreater(self.agent.next_prompt_tokens(), self.BUDGET)
+    stream = mock.AsyncMock()
+    with mock.patch.object(serve.Agent, "stream", stream):
+      self.assertTrue(run(self.agent.compact()))
+    stream.assert_not_called()  # no notes needed
+    self.assertEqual(self.agent.messages[:2], self.head)
+    self.assertEqual(self.agent.messages[-2]["content"], newest)
+    self.assertLessEqual(self.agent.next_prompt_tokens(), self.BUDGET)
+    results = [m["content"] for m in self.agent.messages if m["role"] == "tool"]
+    self.assertIn("removed to save context", results[0])
+    # the newest results stay whole while the prompt fits
+    self.assertLess(sum("removed" in r for r in results), len(results) - 1)
+
+  def test_notes_replace_old_turns(self):
+    self.agent.messages = self.head + self.turns(20, 3000, 300)
+    tail = self.agent.messages[-7:]  # from the call of the oldest kept result
+    notes = reply("notes: wrote out/a.csv, next check units")
+    stream = mock.AsyncMock(return_value=notes)
+    with mock.patch.object(serve.Agent, "stream", stream), \
+         mock.patch.object(serve.Agent, "report", mock.AsyncMock()):
+      self.assertTrue(run(self.agent.compact()))
+    sent = stream.call_args.args[0]
+    self.assertEqual(sent[:2], self.head)
+    self.assertEqual(sent[-1]["content"], serve.SUMMARY_PROMPT)
+    self.assertEqual(self.agent.messages[:2], self.head)
+    self.assertIn("notes: wrote out/a.csv", self.agent.messages[2]["content"])
+    self.assertEqual(self.agent.messages[3:], tail)
+    self.assertLessEqual(self.agent.next_prompt_tokens(), self.BUDGET)
+
+  def test_estimate_learns_from_the_measured_prompt(self):
+    self.agent.messages = self.head
+    estimate = self.agent.estimate_prompt_tokens()
+    measured = reply("ok")
+    measured.usage = types.SimpleNamespace(
+        prompt_tokens=estimate + 700, completion_tokens=1,
+        prompt_tokens_details=None)
+    run(self.agent.record(measured))
+    self.agent.messages = self.head + [{"role": "user", "content": "z" * 400}]
+    self.assertEqual(self.agent.next_prompt_tokens(),
+                     self.agent.estimate_prompt_tokens() + 700)
+
+  def test_settings_from_the_environment(self):
+    env = dict(os.environ, COMPACT_AT_TOKENS="12000",
+               INPUT_TOKENS_PER_MINUTE="15000")
+    out = subprocess.run(
+        [sys.executable, "-c", "import serve; print(serve.TOOL_RESULT_CHARS,"
+         " serve.INPUT_TOKENS_PER_MINUTE)"],
+        cwd=ROOT, env=env, capture_output=True, text=True, check=True)
+    self.assertEqual(out.stdout.split(), ["12000", "15000"])
 
 if __name__ == "__main__":
   unittest.main()

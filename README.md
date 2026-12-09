@@ -32,7 +32,22 @@ task's instruction names and check the files at those paths by their format.
 deadline is near, instead of giving up after a fixed count, since the free
 Gemini API refuses requests (429 and 503) for minutes at busy times. A 429 for
 a daily quota, or with a retry delay of an hour or more, ends the work at once
-and goes to the wrap-up instead.
+and goes to the wrap-up instead. A 429 with a shorter retry delay is retried
+after that delay.
+
+For endpoints with small token quotas, two settings under `env:` in
+`submission.yaml` keep each call small:
+
+- `COMPACT_AT_TOKENS` is the prompt budget in tokens (default 150000). Above it,
+  old tool results are cut first, oldest first, and then older turns are
+  replaced by the model's own notes. The system prompt, the task and the latest
+  turns stay. Each tool result is clipped to about a quarter of the budget.
+- `INPUT_TOKENS_PER_MINUTE` (default no limit) makes each call wait until the
+  prompts sent in the last minute leave room for it.
+
+A 429 for a per-minute input-token quota sets the pacing limit to the quota's
+size and the budget to three quarters of it, so a run without these settings
+adapts after its first refusal.
 
 ## Model
 
@@ -60,13 +75,14 @@ The tests run the gate's container scripts with the local `python3` and drive
 `.github/workflows/dev-task.yml` runs dev tasks on GitHub Actions, one task per
 job, and uploads each run folder encrypted, without the task folders the eval
 downloads (`dev/archive.sh`). The harness model and the judge model are chosen
-separately, so the judge does not share the harness model's quota.
+separately, so the judge does not share the harness model's quota. The
+`compact_at` and `tokens_per_minute` inputs set the two settings above.
 
 The free Gemini tier is too small for a full task. It allows
 `gemini-3.8-flash` and `gemini-4-hydrogen` 20 requests a day each, and a task
-takes 100 or more. `gemma-4-26b` refuses any minute with more than 16,000 input
-tokens, so a long conversation fails on every call. A dev score on the free
-tier measures the quota, not the harness.
+takes 100 or more. `gemma-4-26b` has no daily cap we have hit, but it refuses
+any minute with more than 16,000 input tokens, so it needs `compact_at` 12000
+and `tokens_per_minute` 15000.
 
 ## License
 

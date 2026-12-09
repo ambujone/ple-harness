@@ -13,9 +13,10 @@
 # limitations under the License.
 #
 # Modified by Ambuj A. in 2026: a time cap, a deliverable gate and a final
-# check (gate.py), longer retry waits that stop at a used-up daily quota, and a
-# final message written without the model when it wrote none. Based on the
-# kit's custom-openai sample.
+# check (gate.py), longer retry waits that stop at a used-up daily quota, a
+# final message written without the model when it wrote none, and a prompt
+# budget with per-minute pacing for endpoints with small token quotas. Based on
+# the kit's custom-openai sample.
 
 """Tool-calling harness for any OpenAI-compatible model endpoint.
 
@@ -27,18 +28,21 @@ message. Calls go to the Chat Completions API, or to the Responses API for
 OpenAI's GPT-6 models (`RESPONSES_MODELS`).
 
 Optional environment variables: `MAX_OUTPUT_TOKENS` (default `32000`),
-`COMPACT_AT_TOKENS` (default `150000`), and `REASONING_EFFORT` (default `max`
-for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models).
+`COMPACT_AT_TOKENS` (default `150000`), `INPUT_TOKENS_PER_MINUTE` (default `0`,
+no limit), and `REASONING_EFFORT` (default `max` for Claude, GLM, GPT-6 and
+DeepSeek-V4, `high` for other models).
 """
 
 from __future__ import annotations
 
 import asyncio
+import collections
 import json
 import os
 import posixpath
 import re
 import sys
+import time
 import types
 from typing import Any
 
@@ -64,10 +68,18 @@ RESPONSES_ONLY = re.compile(
 # Claude reuses a cached prompt prefix only where a request marks one
 # (marked()); other models cache on their own.
 CACHE_MARK = "claude" in MODEL.lower()
+# The prompt size, in tokens, above which old turns are trimmed before the next
+# call. A low value keeps every call under a small per-call or per-minute quota.
 COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
-TOOL_RESULT_CHARS = 30_000
-# MCP tools are offered as functions up to this many characters of JSON in all
-DIRECT_MCP_CHARS = 40_000
+# A tool result keeps at most this many characters, about a quarter of the
+# prompt budget, so one result cannot fill a small budget.
+TOOL_RESULT_CHARS = min(30_000, COMPACT_AT_TOKENS)
+# Input tokens the endpoint accepts per minute (0: no limit). Calls wait until
+# the prompts sent in the last minute leave room for the next one.
+INPUT_TOKENS_PER_MINUTE = int(os.environ.get("INPUT_TOKENS_PER_MINUTE", "0"))
+# MCP tools are offered as functions up to this many characters of JSON in all,
+# at most a quarter of the prompt budget
+DIRECT_MCP_CHARS = min(40_000, COMPACT_AT_TOKENS)
 # functions one request may offer (OpenAI's limit), the built-in four included
 MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 12
@@ -83,6 +95,13 @@ def used_up(error: str) -> bool:
   """Whether a 429 error names a quota that will not refill during the run."""
   delay = RETRY_DELAY.search(error)
   return "PerDay" in error or bool(delay and float(delay.group(1)) >= 3600)
+
+
+# A 429 for a per-minute input-token quota, and the quota's size, as the Gemini
+# API words them (quotaId GenerateContentInputTokensPerModelPerMinute-FreeTier).
+MINUTE_TOKENS = re.compile(r"InputTokens\w*PerMinute")
+QUOTA_VALUE = re.compile(r"quotaValue\W{0,12}(\d+)")
+
 
 # How endpoints word an error saying the conversation no longer fits (xAI's:
 # "maximum prompt length is N but the request contains M tokens"). OpenAI's
@@ -814,6 +833,38 @@ class StreamCut(openai.OpenAIError):  # pylint: disable=g-bad-exception-name
   """
 
 
+class Pacer:
+  """Spaces calls so the prompts sent in any minute stay under a token limit."""
+
+  def __init__(self, limit: int = 0):
+    self.limit = limit  # 0: no limit
+    self.sent: collections.deque[tuple[float, int]] = collections.deque()
+
+  def delay(self, tokens: int, now: float) -> float:
+    """Returns the seconds to wait before sending a prompt of `tokens`.
+
+    A prompt larger than the limit waits until the last minute is clear.
+
+    Args:
+      tokens: The size of the next prompt.
+      now: The current `time.monotonic()`.
+    """
+    while self.sent and self.sent[0][0] <= now - 60:
+      self.sent.popleft()
+    if not self.limit:
+      return 0.0
+    wait, used = 0.0, sum(n for _, n in self.sent) + tokens
+    for at, n in self.sent:
+      if used <= self.limit:
+        break
+      used, wait = used - n, at + 60 - now
+    return wait
+
+  def add(self, at: float, tokens: int) -> None:
+    """Records a prompt of `tokens` sent at `at`."""
+    self.sent.append((at, tokens))
+
+
 class Agent:
   """Manages the conversation, tool execution, and context compaction loop."""
 
@@ -824,6 +875,12 @@ class Agent:
     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
     self.messages: list[dict[str, Any]] = []
     self.prompt_tokens = 0
+    # how many tokens the estimate fell short of the last measured prompt
+    self.undercount = 0
+    self.pace = Pacer(INPUT_TOKENS_PER_MINUTE)
+    # the largest prompt a per-minute quota leaves room for, once one refused
+    # a call
+    self.quota_cap: int | None = None
     # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
     # lowered by shrink_output when the endpoint refuses that many), or less
     # when the context window has less room beside the prompt.
@@ -938,8 +995,10 @@ class Agent:
       left = self.session.time_left()
       if left is not None:
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
-      if self.prompt_tokens > self.compact_at():
+      if self.next_prompt_tokens() > self.compact_at():
         await self.compact()
+        if self.next_prompt_tokens() > self.compact_at():
+          self.cut_unread()
 
   async def finish(self, why: str) -> str:
     """Prompts the model for a final summary without tools when time is up.
@@ -1123,6 +1182,8 @@ class Agent:
               " refill in time, so the run wraps up"
           )
           raise OutOfTime(str(exc)[:300]) from exc
+        if exc.status_code == 429:
+          await self.learn_minute_quota(str(exc))
         failure = exc
       except StreamBadRequest as exc:
         if await self.remedy(str(exc)):
@@ -1132,9 +1193,16 @@ class Agent:
       except (openai.APIError, StreamCut) as exc:
         failure = exc
       left = self.session.time_left()
-      # with a deadline, keep retrying at the longest wait until it is near,
-      # so a few minutes of 429 or 503 errors do not end a 6-hour task
-      wait = next(waits, None if left is None else RETRY_WAITS[-1])
+      delay = RETRY_DELAY.search(str(failure))
+      # a 429 that says when its quota refills is retried then, without
+      # moving up the ladder of waits; with a deadline, other failures keep
+      # retrying at the longest wait until it is near, so a few minutes of 429
+      # or 503 errors do not end a 6-hour task
+      wait = (
+          max(RETRY_WAITS[0], float(delay.group(1)) + 1)
+          if delay and isinstance(failure, openai.RateLimitError)
+          else next(waits, None if left is None else RETRY_WAITS[-1])
+      )
       if wait is None:
         raise failure
       if left is not None and left - wait < reserve:
@@ -1147,6 +1215,29 @@ class Agent:
           f"model call failed ({str(failure)[:300]}); again in {wait}s"
       )
       await asyncio.sleep(wait)
+
+  async def learn_minute_quota(self, error: str) -> None:
+    """Paces calls by a per-minute input-token quota that refused one.
+
+    Sets the pacing limit to the quota's size and keeps each prompt to three
+    quarters of it, trimming the conversation now if it is larger.
+
+    Args:
+      error: The error message of a 429 response.
+    """
+    value = QUOTA_VALUE.search(error)
+    if not MINUTE_TOKENS.search(error) or not value:
+      return
+    quota = int(value.group(1))
+    self.pace.limit = min(self.pace.limit or quota, quota)
+    self.quota_cap = quota * 3 // 4
+    if self.next_prompt_tokens() > self.compact_at():
+      await self.session.log(
+          f"context: a {quota} input tokens per minute quota refused the call,"
+          f" so prompts are kept under {self.quota_cap} tokens"
+      )
+      if not await self.compact():
+        self.cut_unread()
 
   async def remedy(self, error: str) -> bool:
     """Adjusts request parameters for the next call after a bad request.
@@ -1314,33 +1405,46 @@ class Agent:
     """Returns the prompt token threshold at which to trigger compaction.
 
     Returns:
-      `COMPACT_AT_TOKENS`, or a lower threshold when the known context window
-      requires more room for output.
+      `COMPACT_AT_TOKENS`, or a lower threshold when a per-minute quota or the
+      known context window requires it.
     """
+    budget = min(COMPACT_AT_TOKENS, self.quota_cap or COMPACT_AT_TOKENS)
     if not self.context_window:
-      return COMPACT_AT_TOKENS
+      return budget
     room = min(self.output_ceiling, self.context_window // 2)
     return max(
         self.context_window // 4,
-        min(COMPACT_AT_TOKENS, self.context_window - room - CONTEXT_MARGIN),
+        min(budget, self.context_window - room - CONTEXT_MARGIN),
     )
 
-  def estimate_prompt_tokens(self) -> int:
-    """Estimates prompt token count at four JSON characters per token.
+  def estimate_tokens(self, messages: list[dict[str, Any]]) -> int:
+    """Estimates a prompt's token count at four JSON characters per token.
 
-    Skips `output_items`, which repeat a Responses API turn's text and calls
-    plus encrypted reasoning whose length does not track its token count.
+    Counts the tool definitions sent with every call. Skips `output_items`,
+    which repeat a Responses API turn's text and calls plus encrypted reasoning
+    whose length does not track its token count.
+
+    Args:
+      messages: The conversation the prompt sends.
 
     Returns:
-      Estimated number of tokens in `self.messages`.
+      Estimated number of tokens in `messages` and the tools.
     """
     return (
-        sum(
+        len(json.dumps(self.tools))
+        + sum(
             len(json.dumps({k: v for k, v in m.items() if k != "output_items"}))
-            for m in self.messages
+            for m in messages
         )
-        // 4
-    )
+    ) // 4
+
+  def estimate_prompt_tokens(self) -> int:
+    """Estimates the token count of a prompt sending `self.messages`."""
+    return self.estimate_tokens(self.messages)
+
+  def next_prompt_tokens(self) -> int:
+    """Estimates the next call's prompt size, corrected by the last count."""
+    return self.estimate_prompt_tokens() + self.undercount
 
   async def stream(
       self,
@@ -1367,7 +1471,19 @@ class Agent:
       CutOff: If the stream times out at `left - reserve`.
       asyncio.CancelledError: If the task is cancelled during streaming.
     """
+    tokens = self.estimate_tokens(messages)
+    wait = self.pace.delay(tokens, time.monotonic())
     left = self.session.time_left()
+    if wait > 0:
+      await self.session.log(
+          f"pacing: {wait:.0f}s to stay under {self.pace.limit} input tokens"
+          " a minute"
+      )
+      await asyncio.sleep(
+          wait if left is None else min(wait, max(0, left - reserve))
+      )
+      left = self.session.time_left()
+    started = time.monotonic()
     self.max_output = self.output_limit()
     reply = Reply()
 
@@ -1423,6 +1539,10 @@ class Agent:
       ):
         raise
       raise StreamBadRequest(said["message"]) from exc
+    self.pace.add(
+        started,
+        getattr(reply.usage, "prompt_tokens", None) or tokens,
+    )
     for n, call in reply.calls.items():
       call["id"] = call["id"] or f"call_{n}_{len(self.messages)}"
       # some open models leak chat-template tokens into it
@@ -1509,6 +1629,7 @@ class Agent:
       self.prompt_tokens = self.estimate_prompt_tokens()
       return
     self.prompt_tokens = reply.usage.prompt_tokens or 0
+    self.undercount = max(0, self.prompt_tokens - self.estimate_prompt_tokens())
     await self.report(reply)
 
   async def report(self, reply: Reply) -> None:
@@ -1696,11 +1817,12 @@ class Agent:
   async def compact(self, force: bool = False) -> bool:
     """Compacts conversation history without modifying unread tool results.
 
-    First truncates older read tool outputs (keeping `KEEP_RECENT_RESULTS`
-    unless `force` is `True`). If that is insufficient, summarizes older turns
-    via a model call. Claude's thinking blocks stay on the kept turns: a block's
-    signature does not depend on the turns before it, and Claude refuses a tool
-    loop whose newest turn lost its block.
+    First truncates older read tool outputs, oldest first (the newest
+    `KEEP_RECENT_RESULTS` only while the prompt is over `compact_at()`, and all
+    of them if `force` is `True`). If that is insufficient, summarizes older
+    turns via a model call. Claude's thinking blocks stay on the kept turns: a
+    block's signature does not depend on the turns before it, and Claude
+    refuses a tool loop whose newest turn lost its block.
 
     Args:
       force: Whether compaction was triggered by a context-full error.
@@ -1715,10 +1837,13 @@ class Agent:
     # with `force`, the endpoint's own count of the prompt wins when it is
     # larger: the estimate can run low
     cuts, size = [], max(
-        self.estimate_prompt_tokens(), self.prompt_tokens if force else 0
+        self.next_prompt_tokens(), self.prompt_tokens if force else 0
     )
-    for n, m in results if force else results[:-KEEP_RECENT_RESULTS]:
-      if force and self.context_window and size <= self.compact_at():
+    old = len(results) - KEEP_RECENT_RESULTS
+    for i, (n, m) in enumerate(results):
+      if size <= self.compact_at() and (
+          self.context_window if force else i >= old
+      ):
         break
       if len(m["content"]) > 600 and id(m) not in unread:
         size -= (len(m["content"]) - 400) // 4
@@ -1731,10 +1856,8 @@ class Agent:
     if cuts:
       await self.session.log(f"context: cut {len(cuts)} old tool results")
       self.prompt_tokens = self.estimate_prompt_tokens()
-      if (
-          not force
-          or not self.context_window
-          or self.prompt_tokens <= self.compact_at()
+      if self.next_prompt_tokens() <= self.compact_at() or (
+          force and not self.context_window
       ):
         return True
     cut = len(self.messages) - 6
@@ -1786,11 +1909,11 @@ class Agent:
     return True
 
   def cut_unread(self) -> bool:
-    """Truncates unread tool results as a last resort when context is full.
+    """Truncates unread tool results as a last resort for a too-big prompt.
 
     Clips each unread tool output exceeding `2 * UNREAD_KEEP` to an equal share
-    of the remaining context window (or halves it when the window size is
-    unknown).
+    of the room left under `compact_at()`, or halves it when that share would
+    barely shrink it.
 
     Returns:
       `True` if at least one unread tool result was shortened, else `False`.
@@ -1798,17 +1921,15 @@ class Agent:
     unread = [m for m in self.unread() if len(m["content"]) > 2 * UNREAD_KEEP]
     if not unread:
       return False
-    share = None
-    if self.context_window:
-      rest = (
-          self.estimate_prompt_tokens()
-          - sum(len(m["content"]) for m in unread) // 4
-      )
-      share = (self.compact_at() - rest) * 4 // len(unread)
+    rest = (
+        self.next_prompt_tokens()
+        - sum(len(m["content"]) for m in unread) // 4
+    )
+    share = (self.compact_at() - rest) * 4 // len(unread)
     for m in unread:
       size = len(m["content"])
       # a share within 100 characters of the size would barely shrink it
-      keep = size // 2 if share is None or share >= size - 100 else share
+      keep = size // 2 if share >= size - 100 else share
       m["content"] = clip(m["content"], max(UNREAD_KEEP, keep))
     self.prompt_tokens = self.estimate_prompt_tokens()
     return True

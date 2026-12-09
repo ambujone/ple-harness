@@ -38,6 +38,14 @@ on:
         default: gemini-4-hydrogen
         type: choice
         options: [gemini-3.8-flash, gemma-4-26b, gemini-4-hydrogen]
+      compact_at:
+        description: COMPACT_AT_TOKENS, the prompt size in tokens that starts trimming old turns (empty for 150000)
+        required: false
+        default: ""
+      tokens_per_minute:
+        description: INPUT_TOKENS_PER_MINUTE, the most input tokens sent per minute (empty for no limit)
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -121,10 +129,21 @@ jobs:
           echo "the proxy did not start"
           exit 1
 
-      - name: Use the chosen model
+      - name: Use the chosen model and settings
+        env:
+          COMPACT_AT: ${{ inputs.compact_at }}
+          PER_MINUTE: ${{ inputs.tokens_per_minute }}
         run: |
           sed -i "s#^model_api: .*#model_api: google-cloud/$MODEL#" entry/submission.yaml
-          grep '^model_api' entry/submission.yaml
+          settings=""
+          for pair in "COMPACT_AT_TOKENS=$COMPACT_AT" "INPUT_TOKENS_PER_MINUTE=$PER_MINUTE"; do
+            value=${pair#*=}
+            [ -z "$value" ] && continue
+            [[ "$value" =~ ^[0-9]+$ ]] || { echo "${pair%%=*} must be a number"; exit 1; }
+            settings+="  ${pair%%=*}: \"$value\""$'\n'
+          done
+          [ -n "$settings" ] && printf 'env:\n%s' "$settings" >> entry/submission.yaml
+          sed -n '/^model_api/p;/^env:/,$p' entry/submission.yaml
 
       - name: Run the task
         working-directory: kit
