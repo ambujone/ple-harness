@@ -29,12 +29,33 @@ import unittest
 import zipfile
 from unittest import mock
 
+import openai
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import gate  # pylint: disable=g-import-not-at-top
 import serve  # pylint: disable=g-import-not-at-top
 
 gate.SCRATCH = tempfile.mkdtemp()  # the rescue script's folder
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def workbook(path, sheets):
+  """Writes a minimal .xlsx with `sheets`: {name: rows of inline strings}."""
+  main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+  rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+  with zipfile.ZipFile(path, "w") as z:
+    z.writestr("[Content_Types].xml", "<Types/>")
+    z.writestr("xl/workbook.xml", f'<workbook xmlns="{main}" xmlns:r="{rel}"><sheets>' + "".join(
+        f'<sheet name="{n}" sheetId="{i}" r:id="rId{i}"/>'
+        for i, n in enumerate(sheets, 1)) + "</sheets></workbook>")
+    z.writestr("xl/_rels/workbook.xml.rels", "<Relationships>" + "".join(
+        f'<Relationship Id="rId{i}" Target="worksheets/sheet{i}.xml"/>'
+        for i in range(1, len(sheets) + 1)) + "</Relationships>")
+    for i, rows in enumerate(sheets.values(), 1):
+      z.writestr(f"xl/worksheets/sheet{i}.xml", f'<worksheet xmlns="{main}"><sheetData>' + "".join(
+          "<row>" + "".join(f'<c t="inlineStr"><is><t>{v}</t></is></c>' for v in r) + "</row>"
+          for r in rows) + "</sheetData></worksheet>")
 
 
 class FakeSession:
@@ -171,6 +192,58 @@ class ContainerScriptTest(unittest.TestCase):
     self.assertEqual(self.facts([good_zip], exists_only=True),
                      {good_zip: {"exists": True}})
 
+  def test_unfilled_content(self):
+    header = [["item", "value"]]
+    filled = header + [["load", "12.5"]]
+    workbook(self.path("full.xlsx"), {"loads": filled, "notes": []})
+    workbook(self.path("thin.xlsx"), {"loads": filled, "checks": header})
+    workbook(self.path("blank.xlsx"), {"Sheet": []})
+    package = self.path("package.zip")
+    with zipfile.ZipFile(package, "w") as z:
+      z.write(self.path("thin.xlsx"), "out/thin.xlsx")
+      z.writestr("out/report.md", "# Report\n" + "The checks pass with margin. " * 5)
+    paths = {
+        "full": self.path("full.xlsx"),
+        "thin": self.path("thin.xlsx"),
+        "blank": self.path("blank.xlsx"),
+        "package": package,
+        "csv": self.path("t.csv", b"item,value\n"),
+        "csv_ok": self.path("u.csv", b"item,value\nload,12.5\n"),
+        "md": self.path("m.md", b"# Calculation report\n\nTBD\n"),
+        "txt": self.path("a.txt", b"42 kN"),
+    }
+    facts = self.facts(list(paths.values()))
+    f = {k: facts[p].get("problem") for k, p in paths.items()}
+    self.assertIsNone(f["full"])
+    self.assertEqual(f["thin"], "has sheets with no rows below the header: checks")
+    self.assertIn("Sheet", f["blank"])
+    self.assertEqual(f["package"], "has an entry out/thin.xlsx that has sheets"
+                     " with no rows below the header: checks")
+    self.assertEqual(f["csv"], "has no rows below the header")
+    self.assertIsNone(f["csv_ok"])
+    self.assertEqual(f["md"], "has almost no text")
+    self.assertIsNone(f["txt"])  # a short answer can be the whole deliverable
+
+  def test_archive_leaves_out_task_folders(self):
+    run_dir = os.path.join(self.dir, "run")
+    for name in ("eval/tasks/t1/instruction.md", "eval/tasks/t1/tests/test.py",
+                 "eval/attempt1/jobs/dev/t1/agent/serve.log",
+                 "eval/artifacts/t1/final_message.md", "proxy.log"):
+      self.path(os.path.join("run", name), b"x")
+    archive = os.path.join(self.dir, "run.tar.gz.enc")
+    env = dict(os.environ, RUN_ARCHIVE_KEY="test-only")
+    subprocess.run([os.path.join(ROOT, "dev", "archive.sh"), run_dir, archive],
+                   env=env, check=True)
+    listing = subprocess.run(
+        "openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000"
+        f" -pass env:RUN_ARCHIVE_KEY -in {archive} | tar tzf -",
+        shell=True, env=env, capture_output=True, text=True, check=True,
+    ).stdout.split()
+    files = sorted(n for n in listing if not n.endswith("/"))
+    self.assertEqual(files, ["run/eval/artifacts/t1/final_message.md",
+                             "run/eval/attempt1/jobs/dev/t1/agent/serve.log",
+                             "run/proxy.log"])
+
   def test_rescue(self):
     out = self.path("job/output/submission.zip")
     self.path("job/output/notes.md", b"# notes\n")
@@ -226,12 +299,14 @@ class GateTest(unittest.TestCase):
     checks.cap()
     run(checks.begin())
     self.assertEqual(checks.outputs, [self.out])  # the spec exists: an input
-    self.assertEqual(run(checks.checkpoint()), "")  # too early
-    checks.start -= 520  # 52% used
-    note = run(checks.checkpoint())
-    self.assertIn("50% of your time is used", note)
+    self.assertEqual(run(checks.checkpoint(3)), "")  # too early
+    note = run(checks.checkpoint(gate.FIRST_TURNS))  # early by turns
+    self.assertIn(f"0% of your time is used, in {gate.FIRST_TURNS} turns", note)
     self.assertIn(f"{self.out}: missing", note)
-    self.assertEqual(run(checks.checkpoint()), "")  # once per checkpoint
+    self.assertEqual(run(checks.checkpoint(20)), "")  # once per checkpoint
+    checks.start -= 520  # 52% used
+    self.assertIn("52% of your time is used", run(checks.checkpoint(21)))
+    self.assertEqual(run(checks.checkpoint(22)), "")
     # first review always runs and reports the file check
     first = run(checks.review())
     self.assertIn("check your work against the task", first)
@@ -248,7 +323,7 @@ class GateTest(unittest.TestCase):
     self.assertTrue(run(checks.review()))
     os.makedirs(os.path.dirname(self.out))
     with zipfile.ZipFile(self.out, "w") as z:
-      z.writestr("a.md", "x")
+      z.writestr("a.md", "The design checks pass. " * 4)
     self.assertEqual(run(checks.review()), "")
 
   def test_review_skipped_near_the_end(self):
@@ -300,6 +375,73 @@ class LoopTest(unittest.TestCase):
     self.assertIn(f"{out}: missing", seen[3])
     with zipfile.ZipFile(out) as z:  # packed by the rescue
       self.assertEqual(z.namelist(), ["basis.md"])
+
+
+  def test_summary_without_the_model(self):
+    """A run whose wrap-up call fails still ends with a final message."""
+    folder = tempfile.mkdtemp()
+    out = os.path.join(folder, "output", "report.xlsx")
+    part = os.path.join(folder, "work", "calc.py")
+    session = FakeSession(f"Write the report to {out}.", folder, left=3600)
+    calls = []
+
+    async def complete(agent, tool_choice="auto", reserve=None, head=None):
+      calls.append(tool_choice)
+      if len(calls) == 1:
+        return reply(calls=[("write_file", {"path": part, "content": "x = 1"})])
+      raise serve.OutOfTime("quota used up")
+
+    with mock.patch.object(serve.Agent, "complete", complete), \
+         mock.patch.object(serve.Agent, "connect_mcp",
+                           mock.AsyncMock(return_value="")):
+      answer = run(serve.solve(session))
+    self.assertEqual(calls, ["auto", "auto", "none"])  # the wrap-up call failed
+    self.assertEqual(answer, "\n".join([
+        "The run ended before the model wrote a final summary.",
+        "Files the task names or the model wrote, at the end:",
+        f"- {out}: missing",
+        f"- {part}: ok, 5 bytes",
+    ]))
+
+
+class RetryTest(unittest.TestCase):
+
+  DAILY = ('{"error": {"code": 429, "details": [{"violations": [{"quotaId":'
+           ' "GenerateRequestsPerDayPerProjectPerModel-FreeTier", "quotaValue":'
+           ' "20"}]}, {"retryDelay": "82804s"}]}}')
+  MINUTE = ('{"error": {"code": 429, "details": [{"violations": [{"quotaId":'
+            ' "GenerateContentInputTokensPerModelPerMinute-FreeTier"}]},'
+            ' {"retryDelay": "20s"}]}}')
+
+  def test_used_up(self):
+    self.assertTrue(serve.used_up(self.DAILY))
+    self.assertTrue(serve.used_up('\\"retryDelay\\": \\"7200s\\"'))
+    self.assertFalse(serve.used_up(self.MINUTE))
+    self.assertFalse(serve.used_up("Error code: 429 - rate limited"))
+
+  def error(self, body):
+    response = mock.Mock(status_code=429, headers={})
+    return openai.RateLimitError(f"Error code: 429 - {body}", response=response,
+                                 body=None)
+
+  def test_daily_quota_stops_at_once(self):
+    agent = serve.Agent(FakeSession("", tempfile.mkdtemp(), left=3600), None)
+    sleep = mock.AsyncMock()
+    with mock.patch.object(serve.Agent, "stream",
+                           mock.AsyncMock(side_effect=self.error(self.DAILY))), \
+         mock.patch.object(serve.asyncio, "sleep", sleep):
+      with self.assertRaises(serve.OutOfTime):
+        run(agent.complete())
+    sleep.assert_not_called()
+
+  def test_minute_quota_is_retried(self):
+    agent = serve.Agent(FakeSession("", tempfile.mkdtemp(), left=3600), None)
+    stream = mock.AsyncMock(side_effect=[self.error(self.MINUTE), reply("ok")])
+    with mock.patch.object(serve.Agent, "stream", stream), \
+         mock.patch.object(serve.Agent, "record", mock.AsyncMock()), \
+         mock.patch.object(serve.asyncio, "sleep", mock.AsyncMock()) as sleep:
+      self.assertEqual(run(agent.complete()).text, "ok")
+    sleep.assert_called_once_with(serve.RETRY_WAITS[0])
 
 
 if __name__ == "__main__":

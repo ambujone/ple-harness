@@ -13,8 +13,9 @@
 # limitations under the License.
 #
 # Modified by Ambuj A. in 2026: a time cap, a deliverable gate and a final
-# check (gate.py), and longer retry waits. Based on the kit's custom-openai
-# sample.
+# check (gate.py), longer retry waits that stop at a used-up daily quota, and a
+# final message written without the model when it wrote none. Based on the
+# kit's custom-openai sample.
 
 """Tool-calling harness for any OpenAI-compatible model endpoint.
 
@@ -73,6 +74,16 @@ KEEP_RECENT_RESULTS = 12
 FINISH_MARGIN_SEC = 180
 # the free Gemini API answers 503 for minutes at busy times
 RETRY_WAITS = (5, 15, 30, 60, 120, 240, 300)
+# A 429 for a quota that will not come back within the run: a daily one, or one
+# whose retry delay is an hour or more. Retrying it only burns the time left.
+RETRY_DELAY = re.compile(r"retryDelay\W{0,12}(\d+(?:\.\d+)?)s")
+
+
+def used_up(error: str) -> bool:
+  """Whether a 429 error names a quota that will not refill during the run."""
+  delay = RETRY_DELAY.search(error)
+  return "PerDay" in error or bool(delay and float(delay.group(1)) >= 3600)
+
 # How endpoints word an error saying the conversation no longer fits (xAI's:
 # "maximum prompt length is N but the request contains M tokens"). OpenAI's
 # error for too many tools ("'tools': array too long") does not match.
@@ -854,7 +865,7 @@ class Agent:
         {"role": "user", "content": self.session.instruction},
     ]
     # head: the text of an answer cut off at the output limit
-    nudges, head = 0, ""
+    nudges, head, turns = 0, "", 0
     while True:
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
@@ -868,6 +879,7 @@ class Agent:
       # what it streamed is the answer if the summary call fails too
       except CutOff:
         return await self.finish("Time is almost up.")
+      turns += 1
       arguments = [parse_arguments(call) for call in reply.calls.values()]
       if reply.text or reply.calls:
         # A turn with neither (its output went to hidden reasoning, or a content
@@ -922,7 +934,7 @@ class Agent:
         self.messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": result}
         )
-      self.messages[-1]["content"] += await self.gate.checkpoint()
+      self.messages[-1]["content"] += await self.gate.checkpoint(turns)
       left = self.session.time_left()
       if left is not None:
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
@@ -1105,6 +1117,12 @@ class Agent:
           continue
         if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
           raise
+        if exc.status_code == 429 and used_up(str(exc)):
+          await self.session.log(
+              f"model call failed ({str(exc)[:300]}); the quota will not"
+              " refill in time, so the run wraps up"
+          )
+          raise OutOfTime(str(exc)[:300]) from exc
         failure = exc
       except StreamBadRequest as exc:
         if await self.remedy(str(exc)):
@@ -1629,6 +1647,8 @@ class Agent:
     size = await self.session.write_file(
         self.path(path), content, append=bool(append)
     )
+    if self.path(path) not in self.gate.written:
+      self.gate.written.append(self.path(path))
     return f"{path} now holds {size} bytes"
 
   async def edit_file(
@@ -1814,9 +1834,9 @@ async def solve(session: taskbridge.Session) -> str:
   answer = ""
   try:
     answer = await Agent(session, checks).run()
-    return answer
   finally:
     await checks.rescue(answer or session.final_message)
+  return answer or session.final_message or await checks.summary()
 
 
 if __name__ == "__main__":

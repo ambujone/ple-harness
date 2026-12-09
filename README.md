@@ -14,11 +14,15 @@ task's instruction names and check the files at those paths by their format.
   serves project applications over MCP (`CAP_SEC` and `CAP_APPS_SEC` under
   `env:` in `submission.yaml` change this). The cap moves the session deadline,
   so the sample's wrap-up and retry budgeting follow it.
-- **Deliverable gate.** At 50% and 85% of the time, any named output that is
-  still missing, empty or unreadable is reported to the model with a request to
-  write a complete first version now. After the run, a missing `.zip` is packed
-  from the files beside it and a missing `.md` or `.txt` gets the final
-  message, so the grader always has a file.
+- **Deliverable gate.** After 15 model turns or a fifth of the time, whichever
+  comes first, and again at 50% and 85%, any named output that is still
+  missing, broken or unfilled is reported to the model with a request to write
+  a complete first version now. Unfilled means a workbook sheet or CSV with
+  only a header row, or a document with almost no text, also inside a zip.
+  After the run, a missing `.zip` is packed from the files beside it and a
+  missing `.md` or `.txt` gets the final message, so the grader always has a
+  file. If the model never wrote a final message, the harness writes one from
+  its file check.
 - **Final check.** When the model says it is done, it gets one round to check
   its files against the deliverables the task states, with a file check of the
   named paths (archive contents included). A second round runs only if that
@@ -26,7 +30,9 @@ task's instruction names and check the files at those paths by their format.
 
 `serve.py` also keeps retrying a failed model call every 5 minutes until the
 deadline is near, instead of giving up after a fixed count, since the free
-Gemini API refuses requests (429 and 503) for minutes at busy times.
+Gemini API refuses requests (429 and 503) for minutes at busy times. A 429 for
+a daily quota, or with a retry delay of an hour or more, ends the work at once
+and goes to the wrap-up instead.
 
 ## Model
 
@@ -52,9 +58,15 @@ The tests run the gate's container scripts with the local `python3` and drive
 `serve.solve` with a scripted model. They need no model, key or Docker.
 
 `.github/workflows/dev-task.yml` runs dev tasks on GitHub Actions, one task per
-job, and uploads each run folder encrypted. It uses `gemini-3.8-flash` by
-default, since the free Gemini tier allows `gemini-4-hydrogen` only 20 requests
-a day.
+job, and uploads each run folder encrypted, without the task folders the eval
+downloads (`dev/archive.sh`). The harness model and the judge model are chosen
+separately, so the judge does not share the harness model's quota.
+
+The free Gemini tier is too small for a full task. It allows
+`gemini-3.8-flash` and `gemini-4-hydrogen` 20 requests a day each, and a task
+takes 100 or more. `gemma-4-26b` refuses any minute with more than 16,000 input
+tokens, so a long conversation fails on every call. A dev score on the free
+tier measures the quota, not the harness.
 
 ## License
 

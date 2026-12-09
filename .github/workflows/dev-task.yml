@@ -15,7 +15,7 @@
 # Runs dev tasks with the kit's eval/run.py, one task per job, on the Gemini API through dev/proxy.
 # Secrets: GEMINI_API_KEY, HF_TOKEN (read access to the gated dataset) and RUN_ARCHIVE_KEY (encrypts the
 # uploaded run folder, because logs and artifacts of a public repository are public).
-# Decrypt a download with:
+# The archive leaves out the task folders (see dev/archive.sh). Decrypt a download with:
 #   openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:RUN_ARCHIVE_KEY -in run.tar.gz.enc | tar xz
 name: dev-task
 
@@ -27,9 +27,15 @@ on:
         required: true
         default: wind-diaphragm-shear
       model:
-        description: Model for the harness and the judge. The free Gemini tier allows gemini-4-hydrogen only 20 requests a day
+        description: Model for the harness. The free Gemini tier allows Flash and Hydrogen 20 requests a day each
         required: true
         default: gemini-3.8-flash
+        type: choice
+        options: [gemini-3.8-flash, gemma-4-26b, gemini-4-hydrogen]
+      judge:
+        description: Judge model for rubric tasks. A model other than the harness's keeps its own daily quota
+        required: true
+        default: gemini-4-hydrogen
         type: choice
         options: [gemini-3.8-flash, gemma-4-26b, gemini-4-hydrogen]
 
@@ -39,9 +45,9 @@ permissions:
 env:
   KIT_REPO: google-research/ple
   KIT_SHA: 5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
-  # the model the run uses, also as judge; the submission's own model_api is set back before any commit
+  # the model the run uses; the submission's own model_api is set back before any commit
   MODEL: ${{ inputs.model }}
-  JUDGE_MODEL: ${{ inputs.model }}
+  JUDGE_MODEL: ${{ inputs.judge }}
 
 jobs:
   plan:
@@ -137,11 +143,9 @@ jobs:
         env:
           RUN_ARCHIVE_KEY: ${{ secrets.RUN_ARCHIVE_KEY }}
         run: |
-          : "${RUN_ARCHIVE_KEY:?set the RUN_ARCHIVE_KEY secret; nothing is uploaded unencrypted}"
           mkdir -p run
           cp proxy.log run/ 2>/dev/null || true
-          tar czf - run | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
-            -pass env:RUN_ARCHIVE_KEY -out "run-$TASK.tar.gz.enc"
+          entry/dev/archive.sh run "run-$TASK.tar.gz.enc"
           ls -l "run-$TASK.tar.gz.enc"
 
       - uses: actions/upload-artifact@v4

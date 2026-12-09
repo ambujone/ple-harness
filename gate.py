@@ -20,14 +20,17 @@ or broken:
 
 - The run stops itself early: after `CAP_SEC` (5 h), or `CAP_APPS_SEC` (4 h)
   when the task serves project applications over MCP.
-- Once half and again once 85% of that time is used, a named output that is
-  still missing or broken is reported to the model with a request to write a
-  complete first version now.
+- After `FIRST_TURNS` model turns or a fifth of that time, whichever comes
+  first, and again at half and 85% of the time, a named output that is still
+  missing, broken or unfilled is reported to the model with a request to write
+  a complete first version now.
 - When the model says it is done, it gets one round to check its files against
   the task's stated deliverables (two if the file check still finds problems).
 - After the run, a still missing `.zip` is packed from the files beside it, and
   a still missing `.md` or `.txt` gets the final message, so the grader always
   has something to read.
+- If the model never wrote a final summary, `summary` writes one from the file
+  check, so the final message is never empty.
 """
 
 from __future__ import annotations
@@ -42,7 +45,8 @@ from typing import Any
 HOUR = 3600
 CAP_SEC = float(os.environ.get("CAP_SEC", 5 * HOUR))
 CAP_APPS_SEC = float(os.environ.get("CAP_APPS_SEC", 4 * HOUR))
-CHECKPOINTS = (0.5, 0.85)  # shares of the time at which outputs are checked
+CHECKPOINTS = (0.2, 0.5, 0.85)  # shares of the time at which outputs are checked
+FIRST_TURNS = 15  # the first checkpoint also comes after this many model turns
 VERIFY_ROUNDS = 2
 # a verify round starts only with this much time left (or a tenth of the run)
 VERIFY_MIN_SEC = 600
@@ -79,11 +83,56 @@ def named_paths(instruction: str, workdir: str) -> list[str]:
 
 
 # Runs in the task container with python3. Prints one JSON object: for each
-# path, whether it exists, its size, a problem if its format looks broken, and
-# the entries of an archive.
-CHECK = r'''
-import json, os, sys, zipfile
+# path, whether it exists, its size, a problem if its format looks broken or
+# its content looks unfilled, and the entries of an archive.
+CHECK = r"""
+import io, json, os, re, sys, zipfile
 OFFICE = (".docx", ".xlsx", ".xlsm", ".pptx")
+DOCS = (".md", ".tex", ".html", ".docx")
+def xml_text(data):
+  return re.sub(rb"<[^>]*>", b"", data).decode("utf-8", "replace")
+def thin_sheets(z):
+  # sheets with a header row only; empty sheets count only when all are empty
+  import xml.etree.ElementTree as ET
+  ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+  rel = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+  rels = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+  targets = {r.get("Id"): r.get("Target") for r in rels}
+  rows = {}
+  for sheet in ET.fromstring(z.read("xl/workbook.xml")).iter(ns + "sheet"):
+    target = targets.get(sheet.get(rel), "")
+    target = target.lstrip("/") if target.startswith("/") else "xl/" + target
+    filled = 0
+    for row in ET.fromstring(z.read(target)).iter(ns + "row"):
+      if any(c.find(ns + t) is not None for c in row.iter(ns + "c") for t in ("v", "f", "is")):
+        filled += 1
+    rows[sheet.get("name")] = filled
+  thin = [n for n, k in rows.items() if k == 1]
+  return thin or ([] if any(rows.values()) else list(rows))
+def content(name, data):
+  # a problem with the content of a file whose format is fine, or None
+  low = name.lower()
+  if low.endswith((".xlsx", ".xlsm")):
+    thin = thin_sheets(zipfile.ZipFile(io.BytesIO(data)))
+    if thin:
+      return "has sheets with no rows below the header: %s" % ", ".join(thin[:20])
+  elif low.endswith(".csv") and len([l for l in data.splitlines() if l.strip()]) <= 1:
+    return "has no rows below the header"
+  elif low.endswith(DOCS):
+    if low.endswith(".docx"):
+      body = xml_text(zipfile.ZipFile(io.BytesIO(data)).read("word/document.xml"))
+    else:
+      body = data.decode("utf-8")
+    if len("".join(body.split())) < 50:
+      return "has almost no text"
+  elif low.endswith(".zip"):
+    z = zipfile.ZipFile(io.BytesIO(data))
+    for n in z.namelist():
+      if not n.endswith("/") and n.lower().endswith((".xlsx", ".xlsm", ".csv", ".zip") + DOCS):
+        problem = content(n, z.read(n))
+        if problem:
+          return "has an entry %s that %s" % (n, problem)
+  return None
 def check(path):
   if EXISTS_ONLY:
     return {"exists": os.path.exists(path)}
@@ -107,7 +156,6 @@ def check(path):
     if not data:
       out["problem"] = "is empty"
     elif low.endswith((".zip",) + OFFICE):
-      import io
       z = zipfile.ZipFile(io.BytesIO(data))
       bad = z.testzip()
       names = [n for n in z.namelist() if not n.endswith("/")]
@@ -142,9 +190,16 @@ def check(path):
       data.decode("utf-8")
   except Exception as e:
     out["problem"] = "does not parse: %s: %s" % (type(e).__name__, str(e)[:200])
+  if "problem" not in out and data:
+    try:
+      problem = content(path, data)
+    except Exception:  # a file it cannot look into is judged by its format
+      problem = None
+    if problem:
+      out["problem"] = problem
   return out
 print(json.dumps({p: check(p) for p in PATHS}))
-'''
+"""
 
 
 def check_command(paths: list[str], exists_only: bool = False) -> str:
@@ -226,6 +281,7 @@ class Gate:
     self.start = time.monotonic()
     self.passed: set[float] = set()
     self.rounds = 0
+    self.written: list[str] = []  # paths the model wrote with write_file
 
   def cap(self) -> None:
     """Moves the session's deadline to the capped time."""
@@ -263,9 +319,13 @@ class Gate:
       return 0.0
     return (time.monotonic() - self.start) / self.total
 
-  async def checkpoint(self) -> str:
+  async def checkpoint(self, turns: int = 0) -> str:
     """Returns a note for the model when a checkpoint finds missing outputs."""
-    due = [c for c in CHECKPOINTS if c <= self.used() and c not in self.passed]
+    used = self.used()
+    due = [
+        c for c in CHECKPOINTS if c not in self.passed
+        and (c <= used or (c == CHECKPOINTS[0] and turns >= FIRST_TURNS))
+    ]
     if not due or not self.outputs:
       return ""
     self.passed.update(due)
@@ -277,10 +337,11 @@ class Gate:
       return ""
     lines = "\n".join(describe(p, facts.get(p, {})) for p in bad)
     return (
-        f"\n\n[{int(max(c for c in due) * 100)}% of your time is used. These"
-        f" paths named in the task are not ready:\n{lines}\nIf they are"
-        " deliverables, write a complete first version of each now, in the"
-        " stated format, then keep improving it.]"
+        f"\n\n[{int(used * 100)}% of your time is used, in {turns} turns."
+        f" These paths named in the task are not ready:\n{lines}\nIf they"
+        " are deliverables, write a complete first version of each now, in"
+        " the stated format and with real values, not placeholders, then keep"
+        " improving it.]"
     )
 
   async def review(self) -> str:
@@ -309,6 +370,17 @@ class Gate:
         + report
         + "\n\nThen answer with your final summary: each deliverable's path"
         " and the key results."
+    )
+
+  async def summary(self) -> str:
+    """Returns a final message from the file check, for a model that wrote none."""
+    paths = self.outputs + [p for p in self.written if p not in self.outputs]
+    facts = await self.check(paths[:50]) if paths else {}
+    lines = [describe(p, facts.get(p, {})) for p in paths[:50]] if facts else []
+    return "\n".join(
+        ["The run ended before the model wrote a final summary."]
+        + (["Files the task names or the model wrote, at the end:"] + lines
+           if lines else [])
     )
 
   async def rescue(self, message: str) -> None:
