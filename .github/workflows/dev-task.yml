@@ -85,6 +85,8 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           version: "0.13.12"
+          # the model proxy still runs uv at the end, and pruning waits on its lock
+          prune-cache: false
 
       - name: Install Harbor
         run: uv tool install harbor==0.20.0 --with websockets
