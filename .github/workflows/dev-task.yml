@@ -26,6 +26,12 @@ on:
         description: Dev task ids, comma-separated (one job each)
         required: true
         default: wind-diaphragm-shear
+      model:
+        description: Model for the harness and the judge. The free Gemini tier allows gemini-4-hydrogen only 20 requests a day
+        required: true
+        default: gemini-3.8-flash
+        type: choice
+        options: [gemini-3.8-flash, gemma-4-26b, gemini-4-hydrogen]
 
 permissions:
   contents: read
@@ -33,7 +39,9 @@ permissions:
 env:
   KIT_REPO: google-research/ple
   KIT_SHA: 5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
-  JUDGE_MODEL: gemini-4-hydrogen
+  # the model the run uses, also as judge; the submission's own model_api is set back before any commit
+  MODEL: ${{ inputs.model }}
+  JUDGE_MODEL: ${{ inputs.model }}
 
 jobs:
   plan:
@@ -106,6 +114,11 @@ jobs:
           done
           echo "the proxy did not start"
           exit 1
+
+      - name: Use the chosen model
+        run: |
+          sed -i "s#^model_api: .*#model_api: google-cloud/$MODEL#" entry/submission.yaml
+          grep '^model_api' entry/submission.yaml
 
       - name: Run the task
         working-directory: kit
