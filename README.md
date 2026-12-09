@@ -1,0 +1,55 @@
+# ple-harness
+
+An entry for the PLE agent-harness competition
+([kit](https://github.com/google-research/ple)). It is the kit's
+`custom-openai` sample with three general additions in `gate.py`. None of them
+knows any task: they read the paths the task's instruction names and check the
+files at those paths by their format.
+
+- **Time cap.** The run stops itself after 5 hours, or 4 hours when the task
+  serves project applications over MCP (`CAP_SEC` and `CAP_APPS_SEC` under
+  `env:` in `submission.yaml` change this). The cap moves the session deadline,
+  so the sample's wrap-up and retry budgeting follow it.
+- **Deliverable gate.** At 50% and 85% of the time, any named output that is
+  still missing, empty or unreadable is reported to the model with a request to
+  write a complete first version now. After the run, a missing `.zip` is packed
+  from the files beside it and a missing `.md` or `.txt` gets the final
+  message, so the grader always has a file.
+- **Final check.** When the model says it is done, it gets one round to check
+  its files against the deliverables the task states, with a file check of the
+  named paths (archive contents included). A second round runs only if that
+  check still finds a problem.
+
+`serve.py` also waits longer between retries (up to 5 minutes), since the free
+Gemini API answers 503 for minutes at busy times.
+
+## Model
+
+`submission.yaml` declares `google-cloud/gemini-4-hydrogen`. For local and CI
+runs without a Google Cloud project, `dev/proxy/start.sh` serves the same model
+names from the Gemini API with `GEMINI_API_KEY`, using the kit's proxy
+callbacks:
+
+```bash
+export GEMINI_API_KEY=... MODEL_PROXY_KEY=$(openssl rand -hex 24)
+dev/proxy/start.sh <path to the kit clone> &
+export MODEL_PROXY_URL=http://localhost:4000 JUDGE_MODEL=gemini-4-hydrogen
+```
+
+## Tests
+
+```bash
+uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requirements.txt
+.venv/bin/python -m unittest discover tests
+```
+
+The tests run the gate's container scripts with the local `python3` and drive
+`serve.solve` with a scripted model. They need no model, key or Docker.
+
+`.github/workflows/dev-task.yml` runs dev tasks on GitHub Actions, one task per
+job, and uploads each run folder encrypted.
+
+## License
+
+Apache 2.0. `serve.py` and `taskbridge.py` come from the kit (Copyright 2026
+Google LLC). See [LICENSE](LICENSE).
