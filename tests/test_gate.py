@@ -107,6 +107,12 @@ class PureTest(unittest.TestCase):
          "/app/output/memo.docx"],
     )
 
+  def test_relative_path_that_ends_an_absolute_one(self):
+    text = ("Zip the results as `output/submission.zip` and save it to"
+            " /filesystem/job/output/submission.zip.")
+    self.assertEqual(gate.named_paths(text, "/filesystem"),
+                     ["/filesystem/job/output/submission.zip"])
+
 
 class ContainerScriptTest(unittest.TestCase):
   """The check and rescue scripts, run with this machine's python3."""
@@ -167,8 +173,9 @@ class ContainerScriptTest(unittest.TestCase):
 
   def test_rescue(self):
     out = self.path("job/output/submission.zip")
-    self.path("job/output/design_basis.md", b"# basis\n")
-    self.path("job/output/tables/schedule.csv", b"a,b\n")
+    self.path("job/output/notes.md", b"# notes\n")
+    self.path("job/output/data/results.csv", b"a,b\n")
+    self.path("job/output/.keep", b"")
     memo = self.path("job/report/memo.md")
     kept = self.path("job/keep.txt", b"mine")
     session = FakeSession("", self.dir)
@@ -177,7 +184,7 @@ class ContainerScriptTest(unittest.TestCase):
     run(checks.rescue("Summary: done."))
     with zipfile.ZipFile(out) as z:
       self.assertEqual(sorted(z.namelist()),
-                       ["design_basis.md", "tables/schedule.csv"])
+                       ["data/results.csv", "notes.md"])
     with open(memo, encoding="utf-8") as f:
       self.assertEqual(f.read(), "Summary: done.")
     with open(kept, "rb") as f:

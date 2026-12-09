@@ -1113,10 +1113,12 @@ class Agent:
       # a connection error, a timeout, or a stream that errored or ended early
       except (openai.APIError, StreamCut) as exc:
         failure = exc
-      wait = next(waits, None)
+      left = self.session.time_left()
+      # with a deadline, keep retrying at the longest wait until it is near,
+      # so a few minutes of 429 or 503 errors do not end a 6-hour task
+      wait = next(waits, None if left is None else RETRY_WAITS[-1])
       if wait is None:
         raise failure
-      left = self.session.time_left()
       if left is not None and left - wait < reserve:
         await self.session.log(
             f"model call failed ({str(failure)[:300]}); no time left to wait"

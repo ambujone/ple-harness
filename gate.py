@@ -62,8 +62,13 @@ def capped(left: float | None, apps: bool) -> float:
 
 def named_paths(instruction: str, workdir: str) -> list[str]:
   """Returns the file paths `instruction` names, absolute, in order, once each."""
-  found = ABSOLUTE.findall(instruction) + [
+  found = ABSOLUTE.findall(instruction)
+  ends = [posixpath.normpath(a.rstrip(".,;:")) for a in found]
+  # a relative path that ends an absolute one names the same file
+  found += [
       posixpath.join(workdir, p) for p in QUOTED.findall(instruction)
+      if not any(a.endswith("/" + posixpath.normpath(p.rstrip(".,;:")))
+                 for a in ends)
   ]
   out: list[str] = []
   for p in found:
@@ -184,7 +189,9 @@ if path.lower().endswith(".zip"):
   for root, _, names in os.walk(folder):
     for n in names:
       full = os.path.join(root, n)
-      if os.path.isfile(full) and not os.path.islink(full) and full != path:
+      # skip placeholders such as .keep: a zip of only those is no deliverable
+      if (os.path.isfile(full) and not os.path.islink(full) and full != path
+          and not n.startswith(".") and os.path.getsize(full) > 0):
         files.append(full)
         size += os.path.getsize(full)
     if len(files) > 5000 or size > 400 * 2 ** 20:
