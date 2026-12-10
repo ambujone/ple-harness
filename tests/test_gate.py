@@ -447,6 +447,47 @@ class RetryTest(unittest.TestCase):
     self.assertEqual(agent.pace.limit, 16000)
     self.assertEqual(agent.compact_at(), 12000)
 
+  def passed_on(self, body, status=403):
+    """A quota error as LiteLLM passed one on from a streamed call."""
+    response = mock.Mock(status_code=status, headers={})
+    return openai.PermissionDeniedError(
+        f"Error code: {status} - {{'error': {{'message': 'litellm."
+        f"BadRequestError: {body}'}}}}", response=response, body=None)
+
+  def test_minute_quota_under_another_status(self):
+    agent = serve.Agent(FakeSession("", tempfile.mkdtemp(), left=3600), None)
+    stream = mock.AsyncMock(
+        side_effect=[self.passed_on(self.MINUTE), reply("ok")])
+    with mock.patch.object(serve.Agent, "stream", stream), \
+         mock.patch.object(serve.Agent, "record", mock.AsyncMock()), \
+         mock.patch.object(serve.asyncio, "sleep", mock.AsyncMock()) as sleep:
+      self.assertEqual(run(agent.complete()).text, "ok")
+    sleep.assert_called_once_with(21)
+    self.assertEqual(agent.pace.limit, 16000)
+
+  def test_daily_quota_under_another_status(self):
+    agent = serve.Agent(FakeSession("", tempfile.mkdtemp(), left=3600), None)
+    stream = mock.AsyncMock(side_effect=self.passed_on(self.DAILY))
+    with mock.patch.object(serve.Agent, "stream", stream), \
+         mock.patch.object(serve.asyncio, "sleep", mock.AsyncMock()) as sleep:
+      with self.assertRaises(serve.OutOfTime):
+        run(agent.complete())
+    sleep.assert_not_called()
+
+  def test_other_refusals_end_the_call(self):
+    agent = serve.Agent(FakeSession("", tempfile.mkdtemp(), left=3600), None)
+    denied = self.passed_on("API key not valid")
+    with mock.patch.object(serve.Agent, "stream",
+                           mock.AsyncMock(side_effect=denied)), \
+         mock.patch.object(serve.asyncio, "sleep", mock.AsyncMock()) as sleep:
+      with self.assertRaises(openai.PermissionDeniedError):
+        run(agent.complete())
+    sleep.assert_not_called()
+
+  def test_quota_error_inside_the_stream_is_retried(self):
+    said = {"message": self.MINUTE, "type": "invalid_request_error"}
+    self.assertIsInstance(serve.stream_error(said), serve.StreamCut)
+
   def test_busy_server_waits_grow(self):
     agent = serve.Agent(FakeSession("", tempfile.mkdtemp(), left=3600), None)
     busy = openai.InternalServerError(

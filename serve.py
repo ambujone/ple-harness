@@ -101,6 +101,12 @@ def used_up(error: str) -> bool:
 # API words them (quotaId GenerateContentInputTokensPerModelPerMinute-FreeTier).
 MINUTE_TOKENS = re.compile(r"InputTokens\w*PerMinute")
 QUOTA_VALUE = re.compile(r"quotaValue\W{0,12}(\d+)")
+# A quota error is known by its text as well as its status: LiteLLM can pass
+# the provider's 429 on with another status (a 403 for a streamed call) or
+# inside the stream.
+QUOTA_ERROR = re.compile(
+    r"\bcode\W{0,6}429\b|RESOURCE_EXHAUSTED|exceeded your current quota"
+)
 
 
 # How endpoints word an error saying the conversation no longer fits (xAI's:
@@ -827,6 +833,8 @@ def stream_error(error: Any) -> openai.OpenAIError:
     return getattr(error, name, None)
 
   message = str(field("message") or "")
+  if QUOTA_ERROR.search(message):
+    return StreamCut(f"the stream reported an error: {message}")
   named = {field("type"), field("code")} & BAD_REQUEST
   if named or CONTEXT_FULL.search(message):
     return StreamBadRequest(message)
@@ -1188,18 +1196,17 @@ class Agent:
         await self.record(reply)
         return reply
       except openai.APIStatusError as exc:
-        if exc.status_code == 400 and await self.remedy(str(exc)):
+        limited = exc.status_code == 429 or bool(QUOTA_ERROR.search(str(exc)))
+        if (
+            exc.status_code == 400
+            and not limited
+            and await self.remedy(str(exc))
+        ):
           continue
-        if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
+        if not (
+            limited or exc.status_code in (408, 409) or exc.status_code >= 500
+        ):
           raise
-        if exc.status_code == 429 and used_up(str(exc)):
-          await self.session.log(
-              f"model call failed ({str(exc)[:300]}); the quota will not"
-              " refill in time, so the run wraps up"
-          )
-          raise OutOfTime(str(exc)[:300]) from exc
-        if exc.status_code == 429:
-          await self.learn_minute_quota(str(exc))
         failure = exc
       except StreamBadRequest as exc:
         if await self.remedy(str(exc)):
@@ -1208,6 +1215,15 @@ class Agent:
       # a connection error, a timeout, or a stream that errored or ended early
       except (openai.APIError, StreamCut) as exc:
         failure = exc
+        limited = bool(QUOTA_ERROR.search(str(exc)))
+      if limited and used_up(str(failure)):
+        await self.session.log(
+            f"model call failed ({str(failure)[:300]}); the quota will not"
+            " refill in time, so the run wraps up"
+        )
+        raise OutOfTime(str(failure)[:300]) from failure
+      if limited:
+        await self.learn_minute_quota(str(failure))
       left = self.session.time_left()
       delay = RETRY_DELAY.search(str(failure))
       # a 429 that says when its quota refills is retried then, without
@@ -1216,7 +1232,7 @@ class Agent:
       # or 503 errors do not end a 6-hour task
       wait = (
           max(RETRY_WAITS[0], float(delay.group(1)) + 1)
-          if delay and isinstance(failure, openai.RateLimitError)
+          if delay and limited
           else next(waits, None if left is None else RETRY_WAITS[-1])
       )
       if wait is None:
