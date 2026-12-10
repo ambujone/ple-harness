@@ -556,6 +556,21 @@ class PacerTest(unittest.TestCase):
     self.assertGreater(sleep.call_args.args[0], 55)
     self.assertEqual(agent.pace.sent[-1][1], 500)  # the measured prompt
 
+  def test_failed_call_counts(self):
+    """A prompt the endpoint failed on still counts toward the minute."""
+    agent = serve.Agent(FakeSession("", tempfile.mkdtemp(), left=3600), None)
+    agent.pace.limit = 1000
+    busy = openai.InternalServerError(
+        "Error code: 503 - high demand",
+        response=mock.Mock(status_code=503, headers={}), body=None)
+    create = mock.AsyncMock(side_effect=busy)
+    messages = [{"role": "user", "content": "hi " * 400}]
+    with mock.patch.object(serve.client.chat.completions, "create", create):
+      with self.assertRaises(openai.InternalServerError):
+        run(agent.stream(messages, "auto", 0))
+    self.assertEqual(len(agent.pace.sent), 1)
+    self.assertEqual(agent.pace.sent[0][1], agent.estimate_tokens(messages))
+
 
 class BudgetTest(unittest.TestCase):
   """Trimming keeps the prompt under a small COMPACT_AT_TOKENS budget."""

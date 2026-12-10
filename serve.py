@@ -1575,10 +1575,13 @@ class Agent:
       ):
         raise
       raise StreamBadRequest(said["message"]) from exc
-    self.pace.add(
-        started,
-        getattr(reply.usage, "prompt_tokens", None) or tokens,
-    )
+    finally:
+      # the endpoint counts the prompt of a call that fails once it has
+      # started (a 503 mid-stream), so failed calls use up the minute too
+      self.pace.add(
+          started,
+          getattr(reply.usage, "prompt_tokens", None) or tokens,
+      )
     for n, call in reply.calls.items():
       call["id"] = call["id"] or f"call_{n}_{len(self.messages)}"
       # some open models leak chat-template tokens into it
