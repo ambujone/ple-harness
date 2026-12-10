@@ -587,6 +587,31 @@ class BudgetTest(unittest.TestCase):
     self.assertEqual(self.agent.next_prompt_tokens(),
                      self.agent.estimate_prompt_tokens() + 700)
 
+  def test_gate_note_is_a_message_of_its_own(self):
+    """The gate's note is a user message after the trimming, never cut."""
+    folder = tempfile.mkdtemp()
+    out = os.path.join(folder, "output", "report.xlsx")
+    session = FakeSession(f"Write the report to {out}.", folder, left=3600)
+    script = [reply(calls=[("bash", {"command": "echo hi"})])] + [
+        reply("Done.") for _ in range(3)]  # the review asks twice
+    seen = []
+
+    async def complete(agent, tool_choice="auto", reserve=None, head=None):
+      seen.append([dict(m) for m in agent.messages])
+      return script.pop(0)
+
+    with mock.patch.object(serve.Agent, "complete", complete), \
+         mock.patch.object(serve.Agent, "connect_mcp",
+                           mock.AsyncMock(return_value="")), \
+         mock.patch.object(gate, "FIRST_TURNS", 1):
+      run(serve.solve(session))
+    self.assertIn("Your context is small", seen[0][0]["content"])
+    tool, note = seen[1][-2:]
+    self.assertEqual(tool["role"], "tool")
+    self.assertNotIn("not ready", tool["content"])
+    self.assertEqual(note["role"], "user")
+    self.assertIn(f"{out}: missing", note["content"])
+
   def test_settings_from_the_environment(self):
     env = dict(os.environ, COMPACT_AT_TOKENS="12000",
                INPUT_TOKENS_PER_MINUTE="15000")

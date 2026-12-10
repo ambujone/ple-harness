@@ -182,6 +182,14 @@ container, so they are real files of that format.
 When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
 and the key results. That answer is graded together with your files."""
 
+# Added to the system prompt when COMPACT_AT_TOKENS is below SMALL_CONTEXT_TOKENS
+SMALL_CONTEXT_TOKENS = 50_000
+SMALL_CONTEXT = """
+
+Your context is small: the results of older tool calls are removed as you go. Keep the facts and numbers you find in \
+a notes file in your working directory (not in an output folder), and read it back instead of extracting the same \
+data again. Write each deliverable as soon as you have enough to fill it, then improve it."""
+
 MCP_DIRECT = """
 
 The task also offers its own tools (the functions named <server>__<tool>)."""
@@ -917,6 +925,11 @@ class Agent:
                 workdir=self.session.workdir,
                 mcp=mcp,
                 minutes=int(left / 60) if left else "unlimited",
+            )
+            + (
+                SMALL_CONTEXT
+                if COMPACT_AT_TOKENS < SMALL_CONTEXT_TOKENS
+                else ""
             ),
         },
         {"role": "user", "content": self.session.instruction},
@@ -991,7 +1004,7 @@ class Agent:
         self.messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": result}
         )
-      self.messages[-1]["content"] += await self.gate.checkpoint(turns)
+      note = await self.gate.checkpoint(turns)
       left = self.session.time_left()
       if left is not None:
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
@@ -999,6 +1012,9 @@ class Agent:
         await self.compact()
         if self.next_prompt_tokens() > self.compact_at():
           self.cut_unread()
+      # a message of its own, after the trimming, so it is never cut
+      if note:
+        self.messages.append({"role": "user", "content": note.strip()})
 
   async def finish(self, why: str) -> str:
     """Prompts the model for a final summary without tools when time is up.
@@ -1475,7 +1491,7 @@ class Agent:
       CutOff: If the stream times out at `left - reserve`.
       asyncio.CancelledError: If the task is cancelled during streaming.
     """
-    tokens = self.estimate_tokens(messages)
+    tokens = self.estimate_tokens(messages) + self.undercount
     wait = self.pace.delay(tokens, time.monotonic())
     left = self.session.time_left()
     if wait > 0:
@@ -1853,8 +1869,8 @@ class Agent:
         size -= (len(m["content"]) - 400) // 4
         m["content"] = (
             m["content"][:400]
-            + "\n[... removed to save context; run the tool again if needed"
-            " ...]"
+            + "\n[... removed to save context; run the tool again only if you"
+            " did not keep what you need ...]"
         )
         cuts.append(n)
     if cuts:

@@ -42,6 +42,8 @@ For endpoints with small token quotas, two settings under `env:` in
   old tool results are cut first, oldest first, and then older turns are
   replaced by the model's own notes. The system prompt, the task and the latest
   turns stay. Each tool result is clipped to about a quarter of the budget.
+  Below 50,000 the system prompt also asks the model to keep its findings in a
+  notes file, since old results are removed.
 - `INPUT_TOKENS_PER_MINUTE` (default no limit) makes each call wait until the
   prompts sent in the last minute leave room for it.
 
