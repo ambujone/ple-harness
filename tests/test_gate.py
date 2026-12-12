@@ -616,11 +616,14 @@ class BudgetTest(unittest.TestCase):
     self.assertLess(sum("removed" in r for r in results), len(results) - 1)
 
   def test_notes_replace_old_turns(self):
-    self.agent.messages = self.head + self.turns(20, 3000, 300)
+    """Above the small-context budget, a notes call stands in for old turns."""
+    budget = 60000
+    self.agent.messages = self.head + self.turns(20, 15000, 300)
     tail = self.agent.messages[-7:]  # from the call of the oldest kept result
     notes = reply("notes: wrote out/a.csv, next check units")
     stream = mock.AsyncMock(return_value=notes)
-    with mock.patch.object(serve.Agent, "stream", stream), \
+    with mock.patch.object(serve, "COMPACT_AT_TOKENS", budget), \
+         mock.patch.object(serve.Agent, "stream", stream), \
          mock.patch.object(serve.Agent, "report", mock.AsyncMock()):
       self.assertTrue(run(self.agent.compact()))
     sent = stream.call_args.args[0]
@@ -629,7 +632,84 @@ class BudgetTest(unittest.TestCase):
     self.assertEqual(self.agent.messages[:2], self.head)
     self.assertIn("notes: wrote out/a.csv", self.agent.messages[2]["content"])
     self.assertEqual(self.agent.messages[3:], tail)
+    with mock.patch.object(serve, "COMPACT_AT_TOKENS", budget):
+      self.assertLessEqual(self.agent.next_prompt_tokens(), budget)
+
+  def calls(self, count):
+    """`count` rounds that each run a script and write one file."""
+    messages = []
+    for n in range(count):
+      messages += [
+          {"role": "assistant", "content": "", "tool_calls": [
+              {"id": f"r{n}", "type": "function", "function": {
+                  "name": "bash",
+                  "arguments": json.dumps({"command": f"python3 read{n}.py"})}},
+              {"id": f"w{n}", "type": "function", "function": {
+                  "name": "write_file", "arguments": json.dumps(
+                      {"path": f"/w/step{n}.py", "content": "x" * 3000})}}]},
+          {"role": "tool", "tool_call_id": f"r{n}", "content": "y" * 300},
+          {"role": "tool", "tool_call_id": f"w{n}", "content": "ok"},
+      ]
+    messages.append({"role": "assistant", "content": "next"})
+    return messages
+
+  def test_small_budget_lists_the_removed_calls(self):
+    """Under a small budget, old turns become a list of their calls, no model call."""
+    self.agent.messages = self.head + self.calls(20)
+    tail = self.agent.messages[-7:]  # from the call of the oldest kept result
+    stream = mock.AsyncMock()
+    with mock.patch.object(serve.Agent, "stream", stream):
+      self.assertTrue(run(self.agent.compact()))
+    stream.assert_not_called()
+    self.assertEqual(self.agent.messages[:2], self.head)
+    listed = self.agent.messages[2]
+    self.assertEqual(listed["role"], "user")
+    self.assertTrue(listed["content"].startswith(serve.CALL_LIST))
+    self.assertIn("- bash: python3 read0.py (result: 300 characters)",
+                  listed["content"])
+    self.assertIn("- write_file: /w/step17.py (result: 2 characters)",
+                  listed["content"])
+    self.assertNotIn("xxx", listed["content"])  # file contents are not kept
+    self.assertEqual(self.agent.messages[3:], tail)
     self.assertLessEqual(self.agent.next_prompt_tokens(), self.BUDGET)
+    # a second drop keeps the calls of the first
+    self.agent.messages += self.calls(20)[6:]
+    with mock.patch.object(serve.Agent, "stream", stream):
+      run(self.agent.compact())
+    self.assertIn("- bash: python3 read0.py", self.agent.messages[2]["content"])
+    self.assertEqual(
+        sum(serve.CALL_LIST in m["content"] for m in self.agent.messages
+            if isinstance(m.get("content"), str)), 1)
+
+  def test_long_call_list_keeps_the_newest(self):
+    self.agent.dropped_calls = [f"- bash: step {n}" for n in range(5000)]
+    self.agent.messages = self.head + self.calls(20)
+    run(self.agent.drop_turns(len(self.agent.messages) - 7))
+    content = self.agent.messages[2]["content"]
+    self.assertIn("earlier calls not listed", content)
+    self.assertIn("- write_file: /w/step14.py", content)
+    self.assertNotIn("- bash: step 0\n", content)
+    self.assertLessEqual(len(content), self.BUDGET * 4 // 6 + 500)
+
+  def test_quota_refusal_gets_the_prompt_under_the_quota(self):
+    """A history that outgrew a per-minute quota is trimmed on the refusal.
+
+    Run 48475057792 refused every call for its last two hours: notes calls
+    failed or came back empty, so the turns were kept and the prompt stayed
+    over the quota.
+    """
+    with mock.patch.object(serve, "COMPACT_AT_TOKENS", 150000):
+      agent = serve.Agent(FakeSession("", tempfile.mkdtemp(), left=3600), None)
+      agent.messages = self.head + self.calls(30)
+      self.assertGreater(agent.next_prompt_tokens(), 16000)
+      stream = mock.AsyncMock(side_effect=[
+          RetryTest.error(None, RetryTest.MINUTE), reply("ok")])
+      with mock.patch.object(serve.Agent, "stream", stream), \
+           mock.patch.object(serve.Agent, "record", mock.AsyncMock()), \
+           mock.patch.object(serve.asyncio, "sleep", mock.AsyncMock()):
+        self.assertEqual(run(agent.complete()).text, "ok")
+      self.assertEqual(stream.call_count, 2)  # no notes call in between
+      self.assertLessEqual(agent.next_prompt_tokens(), 12000)
 
   def test_estimate_learns_from_the_measured_prompt(self):
     self.agent.messages = self.head

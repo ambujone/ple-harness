@@ -206,6 +206,11 @@ The task also offers its own tools, listed below by server. Call mcp_find to see
 to run it.
 {catalog}"""
 
+# Starts the list of tool calls that stands in for removed turns (drop_turns)
+CALL_LIST = """Earlier turns were removed to save context. The tool calls you made in them, oldest first (their \
+results are gone; your notes file and the files you wrote keep what you saved):"""
+CALL_LIST_END = """Do not extract the same data again. Write the deliverables the task names, then improve them."""
+
 SUMMARY_PROMPT = """The conversation is getting long, so the earlier turns will be removed. Write notes that let you \
 continue without them: what the task requires, what you found in the files, every file you created or changed (with \
 its path and state), the numbers and decisions so far, and what remains to do. Be specific."""
@@ -894,6 +899,8 @@ class Agent:
     # how many tokens the estimate fell short of the last measured prompt
     self.undercount = 0
     self.pace = Pacer(INPUT_TOKENS_PER_MINUTE)
+    # one line per tool call in turns that drop_turns() removed
+    self.dropped_calls: list[str] = []
     # the largest prompt a per-minute quota leaves room for, once one refused
     # a call
     self.quota_cap: int | None = None
@@ -1268,7 +1275,8 @@ class Agent:
           f"context: a {quota} input tokens per minute quota refused the call,"
           f" so prompts are kept under {self.quota_cap} tokens"
       )
-      if not await self.compact():
+      await self.compact()
+      if self.next_prompt_tokens() > self.compact_at():
         self.cut_unread()
 
   async def remedy(self, error: str) -> bool:
@@ -1859,9 +1867,10 @@ class Agent:
     First truncates older read tool outputs, oldest first (the newest
     `KEEP_RECENT_RESULTS` only while the prompt is over `compact_at()`, and all
     of them if `force` is `True`). If that is insufficient, summarizes older
-    turns via a model call. Claude's thinking blocks stay on the kept turns: a
-    block's signature does not depend on the turns before it, and Claude
-    refuses a tool loop whose newest turn lost its block.
+    turns via a model call, or under a small budget replaces them with a list
+    of their tool calls (`drop_turns`). Claude's thinking blocks stay on the
+    kept turns: a block's signature does not depend on the turns before it, and
+    Claude refuses a tool loop whose newest turn lost its block.
 
     Args:
       force: Whether compaction was triggered by a context-full error.
@@ -1906,6 +1915,11 @@ class Agent:
       cut -= 1
     if cut < 10:  # too few turns to be worth a notes call
       return bool(cuts)
+    if self.compact_at() < SMALL_CONTEXT_TOKENS:
+      # a notes call sends about a full prompt again, which a small budget or a
+      # per-minute quota cannot spare, and a prompt still over the budget after
+      # failed notes is refused again and again
+      return await self.drop_turns(cut)
     try:
       notes = await self.stream(
           self.messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}],
@@ -1944,6 +1958,66 @@ class Agent:
         + self.messages[cut:]
     )
     await self.session.log(f"context: replaced {cut - 2} messages with notes")
+    self.prompt_tokens = self.estimate_prompt_tokens()
+    return True
+
+  async def drop_turns(self, cut: int) -> bool:
+    """Replaces the turns before `cut` with a list of their tool calls.
+
+    Takes no model call, so the prompt always gets under the budget. The list
+    keeps each call's tool and its command or path, newest calls first when
+    they do not all fit in a sixth of the budget.
+
+    Args:
+      cut: Index of the first message to keep after the system prompt and task.
+
+    Returns:
+      `True`.
+    """
+    sizes = {
+        m.get("tool_call_id"): len(m["content"])
+        for m in self.messages[2:cut]
+        if m["role"] == "tool"
+    }
+    for m in self.messages[2:cut]:
+      for call in m.get("tool_calls") or []:
+        name, what = call["function"]["name"], call["function"]["arguments"]
+        try:
+          args = json.loads(what or "{}")
+          what = args.get("command") or args.get("path") or what
+        except (ValueError, AttributeError):
+          pass
+        what = " ".join(str(what).split())
+        if len(what) > 160:
+          what = what[:160] + "..."
+        size = sizes.get(call["id"])
+        self.dropped_calls.append(
+            f"- {name}: {what}"
+            + ("" if size is None else f" (result: {size} characters)")
+        )
+    room, lines = self.compact_at() * 4 // 6, []
+    for line in reversed(self.dropped_calls):
+      room -= len(line) + 1
+      if room < 0:
+        break
+      lines.append(line)
+    hidden = len(self.dropped_calls) - len(lines)
+    self.messages = (
+        self.messages[:2]
+        + [{
+            "role": "user",
+            "content": "\n".join(
+                [CALL_LIST]
+                + ([f"({hidden} earlier calls not listed)"] if hidden else [])
+                + lines[::-1]
+                + [CALL_LIST_END]
+            ),
+        }]
+        + self.messages[cut:]
+    )
+    await self.session.log(
+        f"context: replaced {cut - 2} messages with a list of their tool calls"
+    )
     self.prompt_tokens = self.estimate_prompt_tokens()
     return True
 
